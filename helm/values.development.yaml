@@ -1,0 +1,4 @@
+fullnameOverride: hello-service
+
+image:
+  repository: localhost:5000/lab/hello-service

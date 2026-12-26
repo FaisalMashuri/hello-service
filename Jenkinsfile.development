@@ -1,0 +1,249 @@
+
+pipeline {
+    agent {
+        label 'docker-lab'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        APP_NAME = 'hello-service'
+
+        REGISTRY = 'localhost:5000'
+        IMAGE_REPOSITORY = 'localhost:5000/lab/hello-service'
+
+        NAMESPACE = 'development'
+        RELEASE_NAME = 'hello-service'
+
+        CHART_PATH = './helm'
+        VALUES_FILE = './helm/values.development.yaml'
+
+        GIT_SHA = "${sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()}"
+        IMAGE_TAG = "${GIT_SHA}-${BUILD_NUMBER}"
+        IMAGE = "${IMAGE_REPOSITORY}:${IMAGE_TAG}"
+    }
+
+    stages {
+
+        stage('Build Image') {
+            steps {
+                sh '''
+                    set -eu
+
+                    echo "================================"
+                    echo "Application : $APP_NAME"
+                    echo "Branch      : $BRANCH_NAME"
+                    echo "Commit      : $GIT_SHA"
+                    echo "Build       : $BUILD_NUMBER"
+                    echo "Image Tag   : $IMAGE_TAG"
+                    echo "Image       : $IMAGE"
+                    echo "Namespace   : $NAMESPACE"
+                    echo "================================"
+
+                    docker build \
+                        --platform linux/amd64 \
+                        -t "$IMAGE" \
+                        .
+                '''
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'zot-ci-credentials',
+                        usernameVariable: 'REGISTRY_USER',
+                        passwordVariable: 'REGISTRY_PASSWORD'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        printf '%s' "$REGISTRY_PASSWORD" | \
+                            docker login "$REGISTRY" \
+                            --username "$REGISTRY_USER" \
+                            --password-stdin
+
+                        docker push "$IMAGE"
+
+                        echo "Image pushed successfully: $IMAGE"
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Helm') {
+            steps {
+                sh '''
+                    set -eu
+
+                    helm lint "$CHART_PATH" \
+                        -f "$VALUES_FILE" \
+                        --set-string image.repository="$IMAGE_REPOSITORY" \
+                        --set-string image.tag="$IMAGE_TAG"
+
+                    helm template "$RELEASE_NAME" "$CHART_PATH" \
+                        -n "$NAMESPACE" \
+                        -f "$VALUES_FILE" \
+                        --set-string image.repository="$IMAGE_REPOSITORY" \
+                        --set-string image.tag="$IMAGE_TAG" \
+                        > rendered-manifest.yaml
+                '''
+
+                archiveArtifacts(
+                    artifacts: 'rendered-manifest.yaml'
+                )
+            }
+        }
+        stage('Verify Kubernetes Access') {
+            steps {
+                withCredentials([
+                    file(
+                        credentialsId: 'k8s-development-kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+
+                        echo "===== KUBECONFIG ====="
+                        test -s "$KUBECONFIG"
+                        echo "Kubeconfig file exists"
+
+                        echo "===== CURRENT CONTEXT ====="
+                        kubectl config current-context
+
+                        echo "===== API SERVER ====="
+                        kubectl config view --minify \
+                            -o jsonpath='{.clusters[0].cluster.server}'
+                        echo
+
+                        echo "===== AUTHENTICATION ====="
+                        kubectl auth whoami
+
+                        echo "===== AUTHORIZATION ====="
+                        kubectl auth can-i get deployments \
+                            -n development
+
+                        echo "===== CLUSTER CONNECTIVITY ====="
+                        kubectl get deployments -n development
+
+                        echo "===== HELM ACCESS ====="
+                        helm list -n development
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Development') {
+            steps {
+                withCredentials([
+                    file(
+                        credentialsId: 'k8s-development-kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+
+                        helm upgrade --install \
+                            "$RELEASE_NAME" \
+                            "$CHART_PATH" \
+                            --namespace "$NAMESPACE" \
+                            -f "$VALUES_FILE" \
+                            --set-string image.repository="$IMAGE_REPOSITORY" \
+                            --set-string image.tag="$IMAGE_TAG" \
+                            --history-max 10 \
+                            --wait \
+                            --timeout 5m
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                withCredentials([
+                    file(
+                        credentialsId: 'k8s-development-kubeconfig',
+                        variable: 'KUBECONFIG'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+
+                        kubectl rollout status \
+                            "deployment/$RELEASE_NAME" \
+                            -n "$NAMESPACE" \
+                            --timeout=300s
+
+                        kubectl get pods \
+                            -n "$NAMESPACE" \
+                            -l app.kubernetes.io/instance="$RELEASE_NAME"
+
+                        DEPLOYED_IMAGE=$(kubectl get deployment \
+                            "$RELEASE_NAME" \
+                            -n "$NAMESPACE" \
+                            -o jsonpath='{.spec.template.spec.containers[0].image}')
+
+                        echo "Expected: $IMAGE"
+                        echo "Deployed: $DEPLOYED_IMAGE"
+
+                        test "$DEPLOYED_IMAGE" = "$IMAGE"
+
+                        helm list -n "$NAMESPACE"
+
+                        echo "Deployment verification successful"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                def ingressHost = sh(
+                    script: "kubectl get ingress ${env.APP_NAME} -n ${env.NAMESPACE} -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo 'N/A'",
+                    returnStdout: true
+                ).trim()
+
+                def tlsHost = sh(
+                    script: "kubectl get ingress ${env.APP_NAME} -n ${env.NAMESPACE} -o jsonpath='{.spec.tls[0].hosts[0]}' 2>/dev/null || echo ''",
+                    returnStdout: true
+                ).trim()
+
+                def protocol = tlsHost ? "https" : "http"
+                def ingressUrl = (ingressHost != 'N/A' && ingressHost != '') ? "${protocol}://${ingressHost}" : "Not configured"
+
+                echo """
+                ================================
+                DEPLOYMENT SUCCESSFUL
+                Application : ${env.APP_NAME}
+                Image       : ${env.IMAGE}
+                Namespace   : ${env.NAMESPACE}
+                Ingress URL : ${ingressUrl}
+                ================================
+                """.stripIndent()
+            }
+        }
+
+        failure {
+            echo 'Deployment pipeline failed.'
+        }
+
+        always {
+            echo "Build number: ${env.BUILD_NUMBER}"
+        }
+    }
+}
