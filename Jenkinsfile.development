@@ -212,29 +212,46 @@ pipeline {
 
     post {
         success {
-            script {
-                def ingressHost = sh(
-                    script: "kubectl get ingress ${env.APP_NAME} -n ${env.NAMESPACE} -o jsonpath='{.spec.rules[0].host}' 2>/dev/null || echo 'N/A'",
-                    returnStdout: true
-                ).trim()
+            withCredentials([
+                file(
+                    credentialsId: 'k8s-development-kubeconfig',
+                    variable: 'KUBECONFIG'
+                )
+            ]) {
+                script {
+                    def ingressHost = sh(
+                        script: """
+                            kubectl get ingress ${env.APP_NAME} \
+                                -n ${env.NAMESPACE} \
+                                -o jsonpath='{.spec.rules[0].host}'
+                        """,
+                        returnStdout: true
+                    ).trim()
 
-                def tlsHost = sh(
-                    script: "kubectl get ingress ${env.APP_NAME} -n ${env.NAMESPACE} -o jsonpath='{.spec.tls[0].hosts[0]}' 2>/dev/null || echo ''",
-                    returnStdout: true
-                ).trim()
+                    def tlsHost = sh(
+                        script: """
+                            kubectl get ingress ${env.APP_NAME} \
+                                -n ${env.NAMESPACE} \
+                                -o jsonpath='{.spec.tls[0].hosts[0]}'
+                        """,
+                        returnStdout: true
+                    ).trim()
 
-                def protocol = tlsHost ? "https" : "http"
-                def ingressUrl = (ingressHost != 'N/A' && ingressHost != '') ? "${protocol}://${ingressHost}" : "Not configured"
+                    def protocol = tlsHost ? "https" : "http"
+                    def ingressUrl = ingressHost ?
+                        "${protocol}://${ingressHost}" :
+                        "Not configured"
 
-                echo """
-                ================================
-                DEPLOYMENT SUCCESSFUL
-                Application : ${env.APP_NAME}
-                Image       : ${env.IMAGE}
-                Namespace   : ${env.NAMESPACE}
-                Ingress URL : ${ingressUrl}
-                ================================
-                """.stripIndent()
+                    echo """
+                    ================================
+                    DEPLOYMENT SUCCESSFUL
+                    Application : ${env.APP_NAME}
+                    Image       : ${env.IMAGE}
+                    Namespace   : ${env.NAMESPACE}
+                    Ingress URL : ${ingressUrl}
+                    ================================
+                    """.stripIndent()
+                }
             }
         }
 
